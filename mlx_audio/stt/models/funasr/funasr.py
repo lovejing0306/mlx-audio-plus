@@ -75,6 +75,7 @@ class FunASRConfig:
     n_mels: int = 80
     lfr_m: int = 7
     lfr_n: int = 6
+    use_low_frame_rate: bool = True
 
     # Encoder config
     encoder: SenseVoiceEncoderConfig = field(
@@ -149,6 +150,7 @@ class FunASRConfig:
             n_mels=config_dict.get("n_mels", 80),
             lfr_m=config_dict.get("lfr_m", 7),
             lfr_n=config_dict.get("lfr_n", 6),
+            use_low_frame_rate=config_dict.get("use_low_frame_rate", True),
             encoder=encoder_config,
             adaptor=adaptor_config,
             llm=llm_config,
@@ -188,7 +190,17 @@ class Model(nn.Module):
         # Special token IDs (will be set during loading)
         self._sos_token_id = None
         self._eos_token_id = None
+        self._sos_token_ids = None
+        self._eos_token_ids_sequence = None
         self._eos_token_ids = None
+
+    def _low_frame_audio_token_len(self, frame_len: int) -> int:
+        """Match the official PyTorch fake_token_len calculation."""
+        if not self.config.use_low_frame_rate:
+            return frame_len
+        olens = 1 + (frame_len - 3 + 2 * 1) // 2
+        olens = 1 + (olens - 3 + 2 * 1) // 2
+        return (olens - 1) // 2 + 1
 
     def encode_audio(
         self,
@@ -224,8 +236,20 @@ class Model(nn.Module):
 
         # Adapt to LLM space (adaptor returns tuple of (embeddings, lengths))
         adapted, _ = self.audio_adaptor(encoder_out, lengths)
+        audio_token_len = self._low_frame_audio_token_len(adapted.shape[1])
+        adapted = adapted[:, : min(audio_token_len, adapted.shape[1]), :]
 
         return adapted
+
+    @staticmethod
+    def _find_subsequence(ids: np.ndarray, needle: List[int]) -> Optional[int]:
+        if not needle or len(needle) > len(ids):
+            return None
+        needle_arr = np.asarray(needle)
+        for i in range(len(ids) - len(needle) + 1):
+            if np.array_equal(ids[i : i + len(needle)], needle_arr):
+                return i
+        return None
 
     def _merge_embeddings(
         self,
@@ -266,28 +290,35 @@ class Model(nn.Module):
                 audio_embeddings[b] if audio_embeddings.ndim == 3 else audio_embeddings
             )
 
-            # Find SOS and EOS positions
-            sos_mask = ids == sos_id
-            eos_mask = ids == eos_id
+            ids_np = np.array(ids)
+            sos_positions = self._find_subsequence(ids_np, self._sos_token_ids or [])
+            eos_positions = self._find_subsequence(
+                ids_np, self._eos_token_ids_sequence or []
+            )
 
-            # Convert to numpy for finding positions
-            sos_positions = mx.argmax(sos_mask.astype(mx.int32)).item()
-            eos_positions = mx.argmax(eos_mask.astype(mx.int32)).item()
+            if sos_positions is None and sos_id is not None:
+                matches = np.where(ids_np == sos_id)[0]
+                sos_positions = int(matches[0]) if len(matches) else None
+            if eos_positions is None and eos_id is not None:
+                matches = np.where(ids_np == eos_id)[0]
+                eos_positions = int(matches[0]) if len(matches) else None
+
+            if sos_positions is None or eos_positions is None:
+                raise ValueError("Could not find speech placeholder tokens in prompt")
 
             # Build merged embeddings
             # [text_before_sos, sos_emb, audio_emb, eos_emb, text_after_eos]
             parts = []
 
             # Text before SOS (including SOS)
-            if sos_positions >= 0:
-                parts.append(text_emb[: sos_positions + 1])
+            speech_start_len = len(self._sos_token_ids or [sos_id])
+            parts.append(text_emb[: sos_positions + speech_start_len])
 
             # Audio embeddings
             parts.append(audio_emb)
 
             # Text from EOS onwards
-            if eos_positions >= 0:
-                parts.append(text_emb[eos_positions:])
+            parts.append(text_emb[eos_positions:])
 
             merged = mx.concatenate(parts, axis=0)
             all_embeddings.append(merged)
@@ -302,6 +333,25 @@ class Model(nn.Module):
             padded.append(emb)
 
         return mx.stack(padded, axis=0)
+
+    def _merge_prompt_parts(
+        self,
+        prompt_before_audio: str,
+        prompt_after_audio: str,
+        audio_embeddings: mx.array,
+    ) -> mx.array:
+        """Tokenize text around the audio placeholder and splice embeddings."""
+        before_ids = mx.array([self._tokenizer.encode(prompt_before_audio)])
+        after_ids = mx.array([self._tokenizer.encode(prompt_after_audio)])
+        before_embeddings = self.llm.get_input_embeddings()(before_ids)
+        after_embeddings = self.llm.get_input_embeddings()(after_ids)
+
+        if audio_embeddings.ndim == 2:
+            audio_embeddings = audio_embeddings[None, ...]
+
+        return mx.concatenate(
+            [before_embeddings, audio_embeddings, after_embeddings], axis=1
+        )
 
     def _build_system_prompt(
         self,
@@ -376,30 +426,34 @@ class Model(nn.Module):
         mx.array
             Input embeddings for generation
         """
-        # Build system prompt based on task
-        system_prompt = self._build_system_prompt(
-            task=task,
-            language=language,
-            target_language=target_language,
-            initial_prompt=initial_prompt,
+        if task == TASK_TRANSCRIBE:
+            system_prompt = "You are a helpful assistant."
+            if initial_prompt:
+                system_prompt = f"{initial_prompt}\n\n{system_prompt}"
+            user_prompt = "语音转写成中文："
+        else:
+            system_prompt = self._build_system_prompt(
+                task=task,
+                language=language,
+                target_language=target_language,
+                initial_prompt=initial_prompt,
+            )
+            user_prompt = ""
+
+        prompt_before_audio = (
+            f"{self.config.im_start_token}system\n"
+            f"{system_prompt}{self.config.im_end_token}"
+            f"{self.config.im_start_token}user\n"
+            f"{user_prompt}"
+        )
+        prompt_after_audio = (
+            f"{self.config.im_end_token}"
+            f"{self.config.im_start_token}assistant\n"
         )
 
-        prompt_parts = [
-            f"{self.config.im_start_token}system\n{system_prompt}{self.config.im_end_token}",
-            f"{self.config.im_start_token}user\n",
-            f"{self.config.sos_token}{self.config.eos_token}",
-            f"{self.config.im_end_token}",
-            f"{self.config.im_start_token}assistant\n",
-        ]
-        prompt = "".join(prompt_parts)
-
-        # Tokenize
-        input_ids = mx.array([self._tokenizer.encode(prompt)])
-
-        # Merge audio embeddings
-        input_embeddings = self._merge_embeddings(input_ids, audio_embeddings)
-
-        return input_embeddings
+        return self._merge_prompt_parts(
+            prompt_before_audio, prompt_after_audio, audio_embeddings
+        )
 
     def _sample_next_token(
         self,
@@ -994,28 +1048,34 @@ class Model(nn.Module):
         if self._tokenizer is None:
             return
 
-        # Get special token IDs
+        # Get special token IDs. These markers are multi-token in Qwen tokenizers, so
+        # keep the full sequences for prompt matching.
         try:
-            self._sos_token_id = self._tokenizer.encode(
+            self._sos_token_ids = self._tokenizer.encode(
                 self.config.sos_token, add_special_tokens=False
-            )[0]
+            )
+            self._sos_token_id = self._sos_token_ids[0] if self._sos_token_ids else None
         except Exception:
             self._sos_token_id = None
+            self._sos_token_ids = None
 
         try:
-            self._eos_token_id = self._tokenizer.encode(
+            self._eos_token_ids_sequence = self._tokenizer.encode(
                 self.config.eos_token, add_special_tokens=False
-            )[0]
+            )
+            self._eos_token_id = (
+                self._eos_token_ids_sequence[0]
+                if self._eos_token_ids_sequence
+                else None
+            )
         except Exception:
             self._eos_token_id = None
+            self._eos_token_ids_sequence = None
 
         # Set up EOS token IDs for stopping
         self._eos_token_ids = set()
         if hasattr(self._tokenizer, "eos_token_id") and self._tokenizer.eos_token_id:
             self._eos_token_ids.add(self._tokenizer.eos_token_id)
-        if self._eos_token_id:
-            self._eos_token_ids.add(self._eos_token_id)
-
         # Add common EOS tokens
         for token in ["<|endoftext|>", "<|im_end|>", "</s>"]:
             try:

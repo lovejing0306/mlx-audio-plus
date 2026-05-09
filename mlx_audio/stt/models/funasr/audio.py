@@ -15,7 +15,6 @@ from typing import Union
 import mlx.core as mx
 import numpy as np
 
-from mlx_audio.dsp import hamming, mel_filters, stft
 from mlx_audio.stt.utils import load_audio
 
 # Audio hyperparameters for Fun-ASR
@@ -29,6 +28,95 @@ LFR_M = 7  # Stack every 7 frames
 LFR_N = 6  # Subsample by factor of 6
 
 
+def _next_power_of_2(x: int) -> int:
+    return 1 << (x - 1).bit_length()
+
+
+def _hz_to_mel(freq: np.ndarray | float) -> np.ndarray | float:
+    return 1127.0 * np.log1p(np.asarray(freq) / 700.0)
+
+
+def _kaldi_mel_filterbank(
+    sample_rate: int,
+    padded_window_size: int,
+    n_mels: int,
+    low_freq: float = 20.0,
+    high_freq: float = 0.0,
+) -> np.ndarray:
+    """Build Kaldi-compatible triangular mel filters for power spectra."""
+    if high_freq <= 0:
+        high_freq += sample_rate / 2
+
+    num_fft_bins = padded_window_size // 2
+    nyquist = 0.5 * sample_rate
+    fft_bin_width = sample_rate / padded_window_size
+
+    mel_low = _hz_to_mel(low_freq)
+    mel_high = _hz_to_mel(high_freq)
+    mel_points = np.linspace(mel_low, mel_high, n_mels + 2, dtype=np.float64)
+    bins = _hz_to_mel(np.arange(num_fft_bins, dtype=np.float64) * fft_bin_width)
+
+    filters = np.zeros((n_mels, num_fft_bins + 1), dtype=np.float32)
+    for i in range(n_mels):
+        left_mel, center_mel, right_mel = mel_points[i : i + 3]
+        up_slope = (bins - left_mel) / (center_mel - left_mel)
+        down_slope = (right_mel - bins) / (right_mel - center_mel)
+        filters[i, :num_fft_bins] = np.maximum(0.0, np.minimum(up_slope, down_slope))
+
+    if high_freq == nyquist:
+        filters[:, num_fft_bins] = 0.0
+    return filters
+
+
+def _kaldi_fbank(
+    audio: np.ndarray,
+    n_mels: int = N_MELS,
+    frame_length: int = N_FFT,
+    frame_shift: int = HOP_LENGTH,
+    sample_rate: int = SAMPLE_RATE,
+    preemphasis_coefficient: float = 0.97,
+    low_freq: float = 20.0,
+) -> np.ndarray:
+    """Compute log mel filterbanks matching torchaudio Kaldi defaults."""
+    audio = np.asarray(audio, dtype=np.float32)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=-1)
+
+    audio = audio * float(1 << 15)
+    if audio.shape[0] < frame_length:
+        num_frames = 0
+    else:
+        num_frames = 1 + (audio.shape[0] - frame_length) // frame_shift
+
+    if num_frames <= 0:
+        return np.zeros((0, n_mels), dtype=np.float32)
+
+    starts = np.arange(num_frames)[:, None] * frame_shift
+    offsets = np.arange(frame_length)[None, :]
+    frames = audio[starts + offsets].astype(np.float32, copy=True)
+
+    frames -= frames.mean(axis=1, keepdims=True)
+    if preemphasis_coefficient != 0.0:
+        original_frames = frames.copy()
+        frames[:, 1:] -= preemphasis_coefficient * original_frames[:, :-1]
+        frames[:, 0] -= preemphasis_coefficient * original_frames[:, 0]
+
+    frames *= np.hamming(frame_length).astype(np.float32)
+
+    padded_window_size = _next_power_of_2(frame_length)
+    spectrum = np.fft.rfft(frames, n=padded_window_size, axis=1)
+    power_spectrum = np.abs(spectrum) ** 2
+
+    filters = _kaldi_mel_filterbank(
+        sample_rate=sample_rate,
+        padded_window_size=padded_window_size,
+        n_mels=n_mels,
+        low_freq=low_freq,
+    )
+    mel_energies = power_spectrum @ filters.T
+    return np.log(np.maximum(mel_energies, np.finfo(np.float32).eps)).astype(np.float32)
+
+
 def log_mel_spectrogram(
     audio: Union[str, np.ndarray, mx.array],
     n_mels: int = N_MELS,
@@ -37,7 +125,7 @@ def log_mel_spectrogram(
     sample_rate: int = SAMPLE_RATE,
 ) -> mx.array:
     """
-    Compute the log-Mel spectrogram with hamming window.
+    Compute Kaldi-compatible log-Mel filterbank features.
 
     Parameters
     ----------
@@ -46,7 +134,7 @@ def log_mel_spectrogram(
     n_mels : int
         The number of Mel-frequency filters
     n_fft : int
-        FFT size
+        Frame length in samples
     hop_length : int
         Hop length for STFT
     sample_rate : int
@@ -59,26 +147,18 @@ def log_mel_spectrogram(
     """
     if isinstance(audio, str):
         audio = load_audio(audio, sr=sample_rate)
-    elif isinstance(audio, np.ndarray):
-        audio = mx.array(audio)
+    if not isinstance(audio, np.ndarray):
+        audio = np.array(audio)
 
-    # Use hamming window (Fun-ASR uses hamming)
-    window = hamming(n_fft)
-
-    # Compute STFT
-    freqs = stft(audio, window=window, n_fft=n_fft, hop_length=hop_length)
-
-    # Compute power spectrum
-    magnitudes = freqs[:-1, :].abs().square()
-
-    # Apply mel filterbank
-    filters = mel_filters(sample_rate, n_fft, n_mels, norm="slaney", mel_scale="htk")
-    mel_spec = magnitudes @ filters.T
-
-    # Log mel spectrogram
-    log_spec = mx.log(mx.maximum(mel_spec, 1e-10))
-
-    return log_spec
+    return mx.array(
+        _kaldi_fbank(
+            audio,
+            n_mels=n_mels,
+            frame_length=n_fft,
+            frame_shift=hop_length,
+            sample_rate=sample_rate,
+        )
+    )
 
 
 def apply_lfr(
@@ -185,7 +265,7 @@ def preprocess_audio(
     lfr_n: int = LFR_N,
     cmvn_mean: mx.array = None,
     cmvn_istd: mx.array = None,
-    apply_normalization: bool = True,
+    apply_normalization: bool = False,
 ) -> mx.array:
     """
     Full audio preprocessing pipeline for Fun-ASR.
